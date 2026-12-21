@@ -78,12 +78,12 @@ Full pre-install copies of every board are in `backups/<board-mac>/`.
 ```
 
 ```python
-from cyberbrick_bridge import Bridge, Robot
+from cyberbrick_bridge import GRIPPER_OPEN, Bridge, Robot
 
 with Bridge() as b, Robot(b, "<arm mac>") as arm:
     arm.move("base", 40, duration=0.8)    # gearmotor, -100..100
     arm.move_for("shoulder", -30, 1.0)    # 360° servo, blocking
-    # no gripper yet: add "gripper": ("angle", 3) to ARM_JOINTS once it's fitted
+    arm.set_angle("gripper", GRIPPER_OPEN)  # 180° servo on PWM3: 0° closed .. 120° open
 ```
 
 Opening the port soft-resets the bridge (about 2.5 s), so keep one `Bridge` open
@@ -122,9 +122,12 @@ The page is a digital copy of the CyberBrick remote. Press ARM, then push a stic
 further you push, the faster the joint moves, and letting go stops it.
 
 - **L stick:** ↔ base, ↕ shoulder.
-- **R stick:** ↕ elbow. Its ↔ axis is reserved for the gripper.
+- **R stick:** ↕ elbow.
+- **Gripper:** its slider, <kbd>Q</kbd> close / <kbd>E</kbd> open (10° a press), or the GRIP button
+  (opens it fully, or closes it fully if it is open). 0° is closed, 120° is open. It holds its angle until a STOP or
+  the arm's failsafe, which leave every servo limp, so it lets go of what it holds.
 - **Keys:** base <kbd>A</kbd>/<kbd>D</kbd>, shoulder <kbd>W</kbd>/<kbd>S</kbd>, elbow
-  <kbd>↑</kbd>/<kbd>↓</kbd>. <kbd>Esc</kbd> or <kbd>Space</kbd> is STOP.
+  <kbd>↑</kbd>/<kbd>↓</kbd>, gripper <kbd>Q</kbd>/<kbd>E</kbd>. <kbd>Esc</kbd> or <kbd>Space</kbd> is STOP.
 
 Each joint has a top-speed slider and a "Flip" box. "One direction per stick" ignores the smaller
 axis of a diagonal push. These settings are remembered in the browser.

@@ -36,7 +36,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
-from cyberbrick_bridge import ARM_JOINTS, Bridge, BridgeError, Robot  # noqa: E402
+from cyberbrick_bridge import ARM_ANGLE_LIMITS, ARM_JOINTS, Bridge, BridgeError, Robot  # noqa: E402
 
 PAGE_FILE = ROOT / 'arm.html'
 PASSWORD_FILE = ROOT / '.dashboard-password'
@@ -52,6 +52,7 @@ RECONNECT_S = 2.0
 RETRY_S = 0.1           # after a stop-a-joint command the arm didn't ack, try again this soon
 RENEW_S = 0.2           # re-send a moving joint's speed this often (the arm's failsafe is 0.6 s)
 STOP_RETRY_S = 0.15     # re-send an unacknowledged STOP this often
+ANGLE_TRIES = 5         # sends of a new gripper angle before giving up (each one also delays the arm's failsafe)
 FAILSAFE_S = 0.6        # the arm firmware's failsafe (failsafe_ms in its cbb_config.json)
 QUALITY_PINGS = 30      # signal quality is measured over this many pings
 POOR_PCT = 80           # below this share of pings answered, the link counts as weak
@@ -125,10 +126,17 @@ class ArmControl:
     """
 
     def __init__(self, connect, joints=ARM_JOINTS, clock=time.monotonic, pinger=ping, wall=time.time,
-                 log=print):
+                 log=print, limits=ARM_ANGLE_LIMITS):
         self.connect = connect
         self.pinger = pinger
         self.joints = [j for j, (kind, _) in joints.items() if kind != 'angle']
+        # positional joints (the gripper): set to an angle once, not held by renewals. A positional
+        # servo holds its angle by itself; STOP leaves it limp (the arm firmware stops every servo).
+        self.angle_joints = {j: tuple(limits.get(j, (0, 180))) for j, (kind, _) in joints.items() if kind == 'angle'}
+        self.angle_want = {}     # joint -> angle the page asked for
+        self.angle_sent = {}     # joint -> angle the arm acknowledged (absent: limp or unknown)
+        self.angle_tries = {}    # joint -> sends of the wanted angle so far
+        self.angle_next = {}     # joint -> when to retry it
         self.clock = clock
         self.wall = wall
         self.printer = log
@@ -195,6 +203,21 @@ class ArmControl:
             self.holds.pop(joint, None)
             return self._status_locked()
 
+    def set_angle(self, joint, angle):
+        """Move a positional joint (the gripper) to `angle` degrees, clamped to its limits."""
+        with self.lock:
+            if joint not in self.angle_joints:
+                raise Refused(f'unknown joint {joint!r}')
+            if not self.armed:
+                raise Refused('not armed: press ARM first')
+            lo, hi = self.angle_joints[joint]
+            angle = max(lo, min(hi, int(round(float(angle)))))
+            if self.angle_want.get(joint) != angle:
+                self.angle_want[joint] = angle
+                self.angle_tries[joint] = 0
+                self.angle_next[joint] = 0.0
+            return self._status_locked()
+
     def stop(self, reason='STOP pressed'):
         with self.lock:
             self._stop_locked(reason)
@@ -233,6 +256,8 @@ class ArmControl:
                 want = {j: s for j, (s, _) in self.holds.items()} if self.armed else {}
             for joint in self.joints:
                 self._drive(joint, want.get(joint, 0), now)
+            for joint in self.angle_joints:
+                self._place(joint, now)
         if now >= self.next_ping:
             self.next_ping = now + PING_S
             self._ping()
@@ -280,6 +305,29 @@ class ArmControl:
                 self.error = f'{joint}: no ack, retrying'
             elif acked and self.error and self.error.startswith(joint + ':'):
                 self.error = None
+
+    def _place(self, joint, now):
+        """Send a positional joint's new angle until the arm acks it, at most ANGLE_TRIES times."""
+        with self.lock:
+            angle = self.angle_want.get(joint)
+            if (not self.armed or angle is None or angle == self.angle_sent.get(joint)
+                    or self.angle_tries.get(joint, 0) >= ANGLE_TRIES or now < self.angle_next.get(joint, 0)):
+                return
+            self.angle_tries[joint] = self.angle_tries.get(joint, 0) + 1
+        acked = self._send(self.robot.command(joint, angle))
+        with self.lock:
+            if self.angle_want.get(joint) != angle:
+                return   # the page asked for another angle meanwhile; that one goes next
+            if acked:
+                self.angle_sent[joint] = angle
+                self._log('info', f'{joint} to {angle}°')
+                if self.error and self.error.startswith(joint + ':'):
+                    self.error = None
+            elif self.angle_tries[joint] >= ANGLE_TRIES:
+                self.error = f'{joint}: the arm did not confirm {angle}°; move it again to retry'
+                self._log('warn', self.error)
+            else:
+                self.angle_next[joint] = now + RETRY_S
 
     def _send_stop(self, now):
         self.stop_attempts += 1
@@ -357,6 +405,7 @@ class ArmControl:
                     self._log('warn', f"receiver loop stalled {health['loop_max_ms']} ms")
                 if (health.get('failsafe') or 0) > (old.get('failsafe') or 0) and old:
                     self._log('warn', 'receiver failsafe stopped the arm')
+                    self._forget_angles_locked()   # its failsafe stops every servo, the gripper too
                 if (health.get('errors') or 0) > (old.get('errors') or 0) and old:
                     self._log('warn', f'receiver error: {health.get("last_error")}')
                 if health.get('crash') and health.get('crash') != old.get('crash'):
@@ -401,6 +450,7 @@ class ArmControl:
         self.armed = False
         self.holds.clear()
         self.sent.clear()
+        self._forget_angles_locked()
         self.stop_pending = None
         self.link.update(state='connecting', bridge=False, why='transmitter disconnected (USB); reconnecting')
         reset = getattr(self.connect, 'reset', None)
@@ -435,6 +485,7 @@ class ArmControl:
         was_armed = self.armed
         self.armed = False
         self.holds.clear()
+        self._forget_angles_locked()   # the arm's STOP leaves its servos limp
         if not self.stop_pending:
             self.stop_attempts = 0
             self.stop_since = self.clock()
@@ -444,6 +495,12 @@ class ArmControl:
             self.last = reason
             self._log('warn' if reason.startswith(('receiver lost', 'lease')) else 'info',
                       f'STOP: {reason}')
+
+    def _forget_angles_locked(self):
+        self.angle_want.clear()
+        self.angle_sent.clear()
+        self.angle_tries.clear()
+        self.angle_next.clear()
 
     def _log(self, level, msg):
         entry = {'t': time.strftime('%H:%M:%S', time.localtime(self.wall())), 'level': level, 'msg': msg}
@@ -465,7 +522,10 @@ class ArmControl:
                 'wanted': {j: s for j, (s, _) in self.holds.items()},
                 'stopping': self.stop_pending, 'stop_attempts': self.stop_attempts if self.stop_pending else 0,
                 'link': link, 'problem': self._link_problem(), 'error': self.error, 'last': self.last,
-                'events': list(self.events)[-25:], 'max_speed': MAX_SPEED}
+                'events': list(self.events)[-25:], 'max_speed': MAX_SPEED,
+                'angle_joints': {j: list(lim) for j, lim in self.angle_joints.items()},
+                'angles': dict(self.angle_sent),          # what positional joints hold (absent: limp)
+                'angles_wanted': dict(self.angle_want)}
 
 
 ARM_MAC_FILE = ROOT / '.arm-mac'   # the arm's radio MAC from the last time it was found (gitignored)
@@ -675,6 +735,8 @@ def make_handler(control, password, local=('127.0.0.1', '::1'), sim=None):
                     return self.reply(200, control.hold(body.get('joint'), body.get('speed', 0)))
                 if self.path == '/release':
                     return self.reply(200, control.release(body.get('joint')))
+                if self.path == '/angle':
+                    return self.reply(200, control.set_angle(body.get('joint'), body.get('angle', 0)))
             except Refused as error:
                 return self.reply(409, {'error': str(error), 'status': control.status()})
             except (ValueError, TypeError) as error:
