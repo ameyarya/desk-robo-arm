@@ -35,6 +35,7 @@ class SimBridge:
         self.lock = threading.Lock()
         self.started = clock()
         self.arm = {}            # (kind, ch) -> speed the simulated arm is running
+        self.angles = {}         # ch -> angle a positional servo holds (absent: limp)
         self.last_counted = None
         self.failsafe_trips = 0
 
@@ -79,14 +80,18 @@ class SimBridge:
                 self.arm[key] = msg['v']
             else:
                 self.arm.pop(key, None)
+        elif op == 'servo_angle':
+            self.angles[msg['ch']] = msg['v']
         elif op == 'stop':
             self.arm.clear()
+            self.angles.clear()   # the firmware's stop_all leaves every servo limp
         if self.failsafe_counts == 'any' or op in MOTION_OPS:
             self.last_counted = self.clock()
 
     def _failsafe(self):
         if self.arm and self.last_counted is not None and self.clock() - self.last_counted > FAILSAFE_S:
             self.arm.clear()
+            self.angles.clear()
             self.failsafe_trips += 1
 
     def arm_moving(self):

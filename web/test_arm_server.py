@@ -433,6 +433,85 @@ class ConcurrencyTest(unittest.TestCase):
         worker.join()
 
 
+class GripperTest(unittest.TestCase):
+    """The gripper is a positional servo (PWM3): set to an angle once, never held by renewals."""
+
+    def angle_sends(self, r):
+        return [m for m in r.bridge.moves() if m.get('op') == 'servo_angle']
+
+    def test_refused_while_disarmed(self):
+        r = Rig()
+        with self.assertRaises(Refused) as e:
+            r.control.set_angle('gripper', 60)
+        self.assertIn('press ARM', str(e.exception))
+        r.run(0.3)
+        self.assertEqual(r.bridge.angles, {})
+
+    def test_angle_is_sent_once_and_held_without_renewals(self):
+        r = Rig().arm()
+        r.control.set_angle('gripper', 60)
+        r.run(1.0)
+        self.assertEqual(r.bridge.angles, {3: 60})
+        self.assertEqual(self.angle_sends(r), [{'op': 'servo_angle', 'ch': 3, 'v': 60}])
+        self.assertEqual(r.control.status()['angles'], {'gripper': 60})
+        r.control.set_angle('gripper', 60)          # same angle again: nothing new to send
+        r.run(0.3)
+        self.assertEqual(len(self.angle_sends(r)), 1)
+
+    def test_angle_is_clamped_to_the_stock_range(self):
+        r = Rig().arm()
+        for asked, want in ((500, 120), (-20, 0), (44.6, 45)):
+            r.control.set_angle('gripper', asked)
+            r.step()
+            self.assertEqual(r.bridge.angles, {3: want})
+
+    def test_only_the_latest_angle_is_sent(self):
+        r = Rig().arm()
+        for a in (10, 20, 30, 40):
+            r.control.set_angle('gripper', a)
+        r.run(0.3)
+        self.assertEqual(self.angle_sends(r), [{'op': 'servo_angle', 'ch': 3, 'v': 40}])
+
+    def test_a_lost_angle_is_retried(self):
+        r = Rig().arm()
+        r.bridge.drop = 2
+        r.control.set_angle('gripper', 90)
+        r.run(0.5)
+        self.assertEqual(r.bridge.angles, {3: 90})
+        self.assertEqual(r.control.status()['angles'], {'gripper': 90})
+
+    def test_retries_are_capped_so_they_cannot_hold_off_the_failsafe(self):
+        r = Rig().arm()
+        r.bridge.drop = 1000
+        r.control.set_angle('gripper', 90)
+        r.run(0.9)                                   # under LOST_AFTER pings: still connected
+        self.assertEqual(len(self.angle_sends(r)), arm_server.ANGLE_TRIES)
+        self.assertIn('did not confirm', r.control.status()['error'])
+        self.assertEqual(r.control.status()['angles'], {})
+
+    def test_stop_leaves_it_limp_and_a_new_angle_is_sent_after_rearming(self):
+        r = Rig().arm()
+        r.control.set_angle('gripper', 60)
+        r.run(0.3)
+        r.control.stop('test')
+        r.run(0.3)
+        self.assertEqual(r.bridge.angles, {})       # the firmware's STOP releases every servo
+        self.assertEqual(r.control.status()['angles'], {})
+        r.arm()
+        r.control.set_angle('gripper', 60)          # same angle as before: sent again
+        r.run(0.3)
+        self.assertEqual(r.bridge.angles, {3: 60})
+
+    def test_moving_joints_still_stop_while_the_gripper_holds(self):
+        r = Rig().arm()
+        r.control.set_angle('gripper', 30)
+        r.run(0.5, hold=('base', 40))
+        self.assertEqual(r.bridge.arm_moving(), {('motor', 1): 40})
+        r.run(arm_server.HOLD_S + 0.1)
+        self.assertEqual(r.bridge.arm_moving(), {})
+        self.assertEqual(r.bridge.angles, {3: 30})
+
+
 class HttpTest(unittest.TestCase):
     def setUp(self):
         self.rig = Rig()
@@ -473,6 +552,16 @@ class HttpTest(unittest.TestCase):
         status, s = self.call('POST', '/stop', {'from': 'test'})
         self.assertFalse(s['armed'])
         self.assertEqual(s['last'], 'test')
+
+    def test_gripper_angle_round_trip(self):
+        status, s = self.call('GET', '/status')
+        self.assertEqual(s['angle_joints'], {'gripper': [0, 120]})
+        self.assertNotIn('gripper', s['joints'])     # not a speed joint
+        self.assertEqual(self.call('POST', '/angle', {'joint': 'gripper', 'angle': 50})[0], 409)
+        self.call('POST', '/arm', {'armed': True})
+        status, s = self.call('POST', '/angle', {'joint': 'gripper', 'angle': 50})
+        self.assertEqual((status, s['angles_wanted']), (200, {'gripper': 50}))
+        self.assertEqual(self.call('POST', '/angle', {'joint': 'base', 'angle': 50})[0], 409)
 
     def test_bad_json_is_not_a_crash(self):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)

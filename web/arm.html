@@ -56,6 +56,9 @@ header{display:flex;align-items:center;justify-content:space-between;gap:12px;ma
 .rocker .knob{width:52px;height:52px;margin:-26px 0 0 -26px}
 .gbtn{width:46px;height:46px;border-radius:50%;background:radial-gradient(circle at 40% 35%,#a29a86,#6d6656);box-shadow:0 3px 0 #4d4738,inset 0 2px 2px #fff5;
   display:grid;place-items:center;font-size:9px;font-weight:700;color:#f3eee2;opacity:.55;cursor:not-allowed}
+.gbtn.fitted{opacity:1;cursor:pointer;user-select:none}
+.gbtn.fitted:active{transform:translateY(2px);box-shadow:0 1px 0 #4d4738,inset 0 2px 2px #fff5}
+.handle:not(.armed) .gbtn.fitted{opacity:.55;cursor:not-allowed}
 .disabled{opacity:.55;cursor:not-allowed}
 .tag{position:absolute;font-size:11px;font-weight:700;color:#4a4334;letter-spacing:.5px;text-transform:uppercase;opacity:.7}
 
@@ -104,7 +107,7 @@ kbd{font:11px ui-monospace,monospace;padding:1px 5px;border:1px solid var(--line
     </div>
     <div class="body">
       <div class="rocker" id="stick-rocker"><div class="knob"></div></div>
-      <div class="gbtn" title="Gripper button (no gripper servo fitted)">GRIP</div>
+      <div class="gbtn" id="grip" title="Gripper: no gripper servo fitted">GRIP</div>
     </div>
   </div>
   <div class="legend" id="legend"></div>
@@ -120,7 +123,8 @@ kbd{font:11px ui-monospace,monospace;padding:1px 5px;border:1px solid var(--line
     <h2>Status</h2>
     <p class="status" id="status">Connecting…</p>
     <p class="hint">ARM, then push the thumbstick or the side stick: the further you push, the faster the joint moves. Let go and it stops.<br>
-      Keys: base <kbd>A</kbd><kbd>D</kbd> · shoulder <kbd>W</kbd><kbd>S</kbd> · elbow <kbd>↑</kbd><kbd>↓</kbd> · STOP <kbd>Esc</kbd>/<kbd>Space</kbd><br>
+      Keys: base <kbd>A</kbd><kbd>D</kbd> · shoulder <kbd>W</kbd><kbd>S</kbd> · elbow <kbd>↑</kbd><kbd>↓</kbd> · gripper close <kbd>Q</kbd> open <kbd>E</kbd> · STOP <kbd>Esc</kbd>/<kbd>Space</kbd><br>
+      The gripper holds its angle until a STOP, which leaves it limp (it lets go).<br>
       Closing the page or losing the connection stops the arm.</p>
   </section>
   <section class="card log">
@@ -136,15 +140,15 @@ const store={get(k,d){try{const v=localStorage.getItem('arm.'+k);return v===null
 
 // The L-ONE Handle's controls and the joints they drive (its arm config): the thumbstick
 // (two axes) turns the base and lifts the shoulder, the single-axis stick moves the elbow,
-// the button works the gripper (not fitted here). + is right / up.
+// the button works the gripper (a positional servo: it is set to an angle, not held). + is right / up.
 const MAP={thumb:{x:'base',y:'shoulder'},rocker:{y:'elbow'}};
 const LABEL={base:'Base',shoulder:'Shoulder',elbow:'Elbow',gripper:'Gripper'};
-const DIRS={base:['left','right'],shoulder:['down','up'],elbow:['down','up'],gripper:['open','close']};
+const DIRS={base:['left','right'],shoulder:['down','up'],elbow:['down','up'],gripper:['closed','open']};  // [-, +]
 const DEFAULT_SPEED={base:40,shoulder:35,elbow:35};
 const KEYS={a:['base',-1],d:['base',1],s:['shoulder',-1],w:['shoulder',1],arrowdown:['elbow',-1],arrowup:['elbow',1]};
-const DEAD=0.15,SEND_MS=120;
-
-let joints=[],maxSpeed=80,armed=false,mine=false,linkOk=false;
+const ANGLE_KEYS={q:['gripper',-1],e:['gripper',1]};   // Q closes (toward 0°), E opens (toward 120°)
+const DEAD=0.15,SEND_MS=120,ANGLE_STEP=10;
+let joints=[],angleJoints={},maxSpeed=80,armed=false,mine=false,linkOk=false;
 const stick={thumb:{x:0,y:0,id:null},rocker:{x:0,y:0,id:null}};
 const keys={};            // joint -> -1/1 while a key is held
 const sentNonZero={};     // joints we've asked to move (so we release them)
@@ -174,9 +178,21 @@ function buildRows(){
     $('joint-rows').appendChild(row);
     $('s-'+j).oninput=e=>{$('o-'+j).textContent=e.target.value+'%';store.set(j+'.speed',+e.target.value)};
     $('f-'+j).onchange=e=>store.set(j+'.flip',e.target.checked)}
+  for(const [j,[lo,hi]] of Object.entries(angleJoints)){
+    const v=Math.min(hi,Math.max(lo,store.get(j+'.angle',Math.round((lo+hi)/2))));
+    const row=document.createElement('div');
+    const [dlo,dhi]=DIRS[j]||['',''];
+    row.innerHTML=`<div class="jrow" title="${LABEL[j]||j}: ${lo}° ${dlo}, ${hi}° ${dhi}. Q/E step it by ${ANGLE_STEP}°; GRIP jumps to the other end.">
+      <span>${LABEL[j]||j}</span><input type="range" id="a-${j}" min="${lo}" max="${hi}" step="5" value="${v}">
+      <output id="ao-${j}">${v}°</output><label id="ah-${j}">limp</label></div>`;
+    $('joint-rows').appendChild(row);
+    $('a-'+j).oninput=e=>setAngle(j,+e.target.value)}
+  const grip=$('grip'),gl=angleJoints.gripper;
+  if(gl){grip.classList.add('fitted');grip.title='Gripper: open it fully, or close it fully if it is open';
+    grip.onclick=()=>{const v=+$('a-gripper').value;setAngle('gripper',v>=(gl[0]+gl[1])/2?gl[0]:gl[1])}}
   $('one-axis').checked=store.get('oneAxis',true);
   $('one-axis').onchange=e=>store.set('oneAxis',e.target.checked);
-  const name=j=>joints.includes(j)?`<b>${LABEL[j]}</b>`:`${LABEL[j]} <i>(not fitted)</i>`;
+  const name=j=>joints.includes(j)||j in angleJoints?`<b>${LABEL[j]}</b>`:`${LABEL[j]} <i>(not fitted)</i>`;
   $('legend').innerHTML=`<div>Thumbstick</div><div>↔ ${name('base')}</div><div>↕ ${name('shoulder')}</div>
     <div style="margin-top:8px">Side stick</div><div>↕ ${name('elbow')}</div>
     <div style="margin-top:8px">Button</div><div>${name('gripper')}</div>`}
@@ -231,6 +247,21 @@ function send(j,sp){
   const req=sp?call('POST','/hold',{joint:j,speed:sp}):call('POST','/release',{joint:j});
   req.catch(e=>{if(sp)onFail(e)}).finally(()=>{inflight[j]=false;
     if(j in pending){const next=pending[j];delete pending[j];send(j,next)}})}
+// Positional joints (the gripper): the page sends the angle it wants; the server sends it to the arm once.
+function angleWord(j,a){const [lo,hi]=angleJoints[j],[dlo,dhi]=DIRS[j]||['',''];
+  return a<=lo?dlo:a>=hi?dhi:dhi?`${Math.round(100*(a-lo)/(hi-lo))}% ${dhi}`:''}
+const angleInflight={},anglePending={};
+function setAngle(j,a){
+  const [lo,hi]=angleJoints[j];a=Math.min(hi,Math.max(lo,Math.round(a)));
+  $('a-'+j).value=a;$('ao-'+j).textContent=a+'°';store.set(j+'.angle',a);
+  $('a-'+j).title=angleWord(j,a);
+  if(!armed){note('ARM first, then move the '+(LABEL[j]||j).toLowerCase()+'.',true);return}
+  sendAngle(j,a)}
+function sendAngle(j,a){
+  if(angleInflight[j]){anglePending[j]=a;return}
+  angleInflight[j]=true;
+  call('POST','/angle',{joint:j,angle:a}).catch(onFail).finally(()=>{angleInflight[j]=false;
+    if(j in anglePending){const next=anglePending[j];delete anglePending[j];sendAngle(j,next)}})}
 function onFail(e){if(e.network)return;note(e.message,true);if(e.status)show(e.status);stopLocal()}
 function stopLocal(){releaseSticks();for(const k in keys)delete keys[k];pump()}
 
@@ -246,7 +277,7 @@ function showArmed(){
   $('led').className='led '+(armed?'armed':linkOk?'ok':'bad')}
 let built=false;
 function show(s){
-  if(!built&&s.joints){joints=s.joints;maxSpeed=s.max_speed||80;buildRows();built=true}
+  if(!built&&s.joints){joints=s.joints;angleJoints=s.angle_joints||{};maxSpeed=s.max_speed||80;buildRows();built=true}
   const wasArmed=armed;armed=!!s.armed;if(!armed){mine=false;if(wasArmed)stopLocal()}
   const L=s.link||{};linkOk=L.state==='ok';
   dot('srv-dot','ok');$('srv-txt').textContent='connected';
@@ -259,6 +290,8 @@ function show(s){
   $('arm-txt').parentElement.title=Q?`Last ${Q.pings} pings: ${Q.acked_pct}% acknowledged by the receiver, ${Q.replied_pct}% answered`:'';
   $('arm-txt').textContent=linkOk?`${L.name||'arm'} ${L.version||''}${sig}${weak?' (missed replies)':''}`:({silent:'replies lost',lost:'no radio contact',connecting:'searching…'}[L.state]||L.state);
   showArmed();
+  for(const j in angleJoints){const held=(s.angles||{})[j],want=(s.angles_wanted||{})[j];
+    $('ah-'+j).textContent=held!==undefined?angleWord(j,held):want!==undefined?'moving…':'limp'}
   const moving=Object.entries(s.running||{}).filter(([,v])=>v).map(([j,v])=>`${LABEL[j]||j} ${v>0?'+':''}${v}%`);
   if(s.stopping){
     banner('Stopping… waiting for the receiver to confirm.');$('banner').className='stopping'}
@@ -309,6 +342,9 @@ for(const b of [$('arm'),$('stop')])b.addEventListener('focus',()=>b.blur());
 addEventListener('keydown',e=>{
   const k=e.key.toLowerCase();
   if(k==='escape'||k===' '){e.preventDefault();estop();return}
+  const g=ANGLE_KEYS[k];
+  if(g&&g[0] in angleJoints&&!e.metaKey&&!e.ctrlKey&&!e.altKey){e.preventDefault();
+    setAngle(g[0],+$('a-'+g[0]).value+g[1]*ANGLE_STEP);return}
   const m=KEYS[k];if(!m||e.metaKey||e.ctrlKey||e.altKey)return;e.preventDefault();if(e.repeat)return;
   if(!armed){note('ARM first.',true);return}
   keys[m[0]]=m[1];pump()});

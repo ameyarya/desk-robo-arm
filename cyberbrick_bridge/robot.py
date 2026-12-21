@@ -11,9 +11,15 @@ ARM_JOINTS = {
     "base": ("motor", 1),
     "shoulder": ("speed", 1),
     "elbow": ("speed", 2),
-    # no gripper fitted yet; once a 180° servo is on PWM3, add:
-    # "gripper": ("angle", 3),
+    # positional servo; the stock L-ONE remote config drives it on PWM3 between 0 (closed) and 120° (open)
+    "gripper": ("angle", 3),
 }
+
+# Allowed angles for positional joints, in degrees: the range the stock CyberBrick config uses.
+# Past it the gripper can stall against its own end stop.
+ARM_ANGLE_LIMITS = {"gripper": (0, 120)}
+GRIPPER_OPEN = 120     # checked on the L-ONE: 120° is fully open,
+GRIPPER_CLOSED = 0     # 0° fully closed
 
 KEEPALIVE_S = 0.2  # must stay well under the receiver's failsafe_ms
 
@@ -23,10 +29,12 @@ class Robot:
     itself while a joint should keep moving (the web server does). Keepalives refresh the
     robot's failsafe, so a lost stop plus running keepalives would keep a joint moving."""
 
-    def __init__(self, bridge, mac, joints=None, trim=None, keepalive=True):
+    def __init__(self, bridge, mac, joints=None, trim=None, keepalive=True, limits=None):
         self.bridge = bridge
         self.mac = mac.lower().replace(":", "")
         self.joints = dict(joints or ARM_JOINTS)
+        # (lo, hi) degrees per positional joint; the arm's own limits apply when using its joints
+        self.limits = dict(limits if limits is not None else ({} if joints else ARM_ANGLE_LIMITS))
         # per-joint speed offset for continuous servos that creep at "0"
         self.trim = dict(trim or {})
         self._moving = set()
@@ -50,7 +58,8 @@ class Robot:
             v = int(value) + (self.trim.get(joint, 0) if value else 0)
             return {"op": "servo_speed", "ch": ch, "v": v}
         if kind == "angle":
-            return {"op": "servo_angle", "ch": ch, "v": int(value)}
+            lo, hi = self.limits.get(joint, (0, 180))
+            return {"op": "servo_angle", "ch": ch, "v": max(lo, min(hi, int(value)))}
         raise ValueError(f"unknown joint kind {kind!r}")
 
     def send(self, msg):
